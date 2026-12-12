@@ -38,7 +38,9 @@ def nonconfirmatory(record):
     if not record:
         return False
     name = Path(unquote(urlsplit(str(record)).path)).name
-    return name.startswith(("exploratory-", "explore-", "blind-repair", "integration-", "online-"))
+    return name.startswith(
+        ("exploratory-", "explore-", "blind-repair", "integration-", "online-", "signal-")
+    )
 
 
 def bank_rows(folder):

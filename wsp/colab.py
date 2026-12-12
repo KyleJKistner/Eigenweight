@@ -36,6 +36,7 @@ FILES = [
     "remote",
     "effects_data",
     "repair",
+    "weight_signal",
 ]
 
 

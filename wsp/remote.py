@@ -96,7 +96,7 @@ class Service:
                 "repair_prompts": self.repair.prompts,
                 "repair_evaluate": self.repair.evaluate,
             }[method](**p)
-        if method in ("archive", "controls", "collect", "pilot_code", "effects"):
+        if method in ("archive", "controls", "collect", "pilot_code", "effects", "weight_signal"):
             key = "folder" if method in ("archive", "pilot_code") else "out"
             data_path = Path(p[key]).resolve()
             if data_path.parent != Path("/content") or not data_path.name.startswith(
@@ -104,6 +104,29 @@ class Service:
             ):
                 raise ValueError("expected a dedicated archive folder")
             p[key] = str(data_path)
+        if method == "weight_signal":
+            from .common import digest
+            from .weight_signal import SIZES, panel
+
+            split, start = p["split"], p["start"]
+            if (
+                self.info["subject"] != QWEN_SHA
+                or not self.chat
+                or split not in SIZES
+                or type(start) is not int
+                or start % 8
+                or not 0 <= start <= SIZES[split] - 8
+            ):
+                raise ValueError("invalid weight signal shard")
+            out = Path(p["out"])
+            if not out.name.startswith("bank-signal-"):
+                raise ValueError("expected dedicated signal folder")
+            lock(out / "settings.json", dict(machine=self.info, split=split, start=start))
+            dst = out / "panels.json"
+            if not dst.exists():
+                rows = [panel(self.worker, split, i) for i in range(start, start + 8)]
+                write(dst, rows, immutable=True)
+            return digest(read(dst))
         if method == "archive":
             return shutil.make_archive(p["folder"], "zip", p["folder"])
         if method == "effects":
