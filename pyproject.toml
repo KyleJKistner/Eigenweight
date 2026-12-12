@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "weight-space-programming"
+version = "0.1.0"
+description = "Executable weight-space interventions and paired forecasting experiments"
+readme = "README.md"
+license = "LicenseRef-Proprietary"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+dependencies = [
+  "tinker==0.43.0", "tinker-cookbook==0.8.2", "torch>=2.6", "transformers>=4.57", "accelerate>=1.0", "numpy>=1.26",
+  "scipy>=1.13", "safetensors>=0.5", "psutil>=6", "sentencepiece>=0.2"
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+
+[project.scripts]
+wsp = "wsp.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["wsp*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
