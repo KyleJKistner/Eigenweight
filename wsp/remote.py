@@ -96,7 +96,15 @@ class Service:
                 "repair_prompts": self.repair.prompts,
                 "repair_evaluate": self.repair.evaluate,
             }[method](**p)
-        if method in ("archive", "controls", "collect", "pilot_code", "effects", "weight_signal"):
+        if method in (
+            "archive",
+            "controls",
+            "collect",
+            "pilot_code",
+            "effects",
+            "weight_signal",
+            "precision",
+        ):
             key = "folder" if method in ("archive", "pilot_code") else "out"
             data_path = Path(p[key]).resolve()
             if data_path.parent != Path("/content") or not data_path.name.startswith(
@@ -104,6 +112,42 @@ class Service:
             ):
                 raise ValueError("expected a dedicated archive folder")
             p[key] = str(data_path)
+        if method == "precision":
+            from .common import digest
+            from .precision import expanded_panel
+            from .rendering import ChatSubject
+            from .weight_signal import SIZES
+
+            split, start, folds, dtype = (p[k] for k in ("split", "start", "folds", "dtype"))
+            if (
+                self.info["subject"] != QWEN_SHA
+                or not self.chat
+                or split not in ("train", "dev")
+                or type(start) is not int
+                or start % 8
+                or not 0 <= start <= SIZES[split] - 8
+                or type(folds) is not int
+                or not 1 <= folds <= 8
+                or dtype not in ("float32", "float16")
+                or not data_path.name.startswith("bank-precision-")
+            ):
+                raise ValueError("invalid precision study shard")
+            settings = dict(
+                machine=self.info, split=split, start=start, folds=folds, compute_dtype=dtype
+            )
+            lock(data_path / "settings.json", settings)
+            dst = data_path / "panels.json"
+            if not dst.exists():
+                if dtype == "float32" and not hasattr(self, "fp32_subject"):
+                    self.fp32_subject = ChatSubject(
+                        Verifier(**dict(self.original.spec, dtype="float32"))
+                    )
+                worker = self.fp32_subject if dtype == "float32" else self.worker
+                if worker.spec["dtype"] != dtype:
+                    raise ValueError("different subject dtype")
+                rows = [expanded_panel(worker, split, i, folds) for i in range(start, start + 8)]
+                write(dst, rows, immutable=True)
+            return digest(read(dst))
         if method == "weight_signal":
             from .common import digest
             from .weight_signal import SIZES, panel

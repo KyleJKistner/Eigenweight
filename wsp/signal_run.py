@@ -179,12 +179,14 @@ def measure(backend, client, groups, scale, *, cache=None):
     )
 
 
-def run(root, arm, n, seed, probe, confirm=False):
+def run(root, arm, n, seed, probe, confirm=False, *, eval_rows=4):
     from dataclasses import asdict
     from .tinker_backend import Backend, Config
 
     if arm not in ("fresh", "repeat") or n not in MILESTONES:
         raise ValueError("unsupported run")
+    if type(eval_rows) is not int or eval_rows < 4 or eval_rows % 4:
+        raise ValueError("choose a positive multiple of four for evaluation")
     cfg = Config(model=FREE, allow_paid=False, ttl=86400)
     if not (
         cfg.model == FREE
@@ -252,7 +254,14 @@ def run(root, arm, n, seed, probe, confirm=False):
                 seed=seed,
             ),
         )
-        result = measure(backend, client, groups, scale, cache=cache)
+        if eval_rows == 4:
+            result = measure(backend, client, groups, scale, cache=cache)
+        else:
+            from .signal_batch import measure as batched_measure
+
+            result = batched_measure(
+                backend, client, groups, scale, cache=cache, rows_per_call=eval_rows
+            )
         return dict(
             **result,
             arm=arm,
@@ -316,6 +325,9 @@ def main():
     p.add_argument("--seen", type=int, choices=MILESTONES, default=1024)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--probe", type=Path)
+    p.add_argument(
+        "--eval-rows", type=int, default=4, help="held-out forward batch size, multiple of four"
+    )
     p.add_argument("--verified-free-storage", action="store_true")
     a = p.parse_args()
     if a.command == "collect":
@@ -327,7 +339,15 @@ def main():
     else:
         if not a.verified_free_storage or not a.probe:
             p.error("verify free storage status and provide a calibration report")
-        run(a.root, a.arm, a.seen, a.seed, read(a.probe), a.command == "confirm")
+        run(
+            a.root,
+            a.arm,
+            a.seen,
+            a.seed,
+            read(a.probe),
+            a.command == "confirm",
+            eval_rows=a.eval_rows,
+        )
 
 
 if __name__ == "__main__":

@@ -218,6 +218,11 @@ def budget(root, seed=0):
 
     nt, t = observed("signal")
     nv, v = observed("check_")
+    # Legacy ledger entries each cover four candidate rows. One logical forward
+    # can now cover several chunks, or fewer examples on recovery.
+    rows_scored = sum(
+        row.get("candidate_rows", 4) for row in usage if row["stage"].startswith("check_")
+    )
     # A timing projection must never open the reserved confirmation measurements.
     times = [
         read(p)["seconds"] for split in ("train", "dev") for p in (root / split).glob("*.json")
@@ -236,7 +241,7 @@ def budget(root, seed=0):
             "calls_of_four_rows": updates + checks // 4,
             "subject_prompt_margins": panels * 108,
             "max_position_visits": 4096 * (updates * 8 + checks),
-            "projected_api_hours": (updates * t / nt + checks / 4 * v / nv) / 3600
+            "projected_api_hours": (updates * t / nt + checks * v / rows_scored) / 3600
             if nt and nv
             else None,
             "projected_collection_hours": float(np.mean(times)) * panels / 8 / 3600
@@ -246,6 +251,7 @@ def budget(root, seed=0):
     return {
         "measured_training_calls": nt,
         "measured_evaluation_calls": nv,
+        "measured_evaluation_rows": rows_scored,
         "measured_collection_shards": len(times),
         "forecast": plans,
     }

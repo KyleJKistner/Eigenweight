@@ -126,7 +126,9 @@ class Backend:
                 if any(r["model"] != cfg.model for r in self.ledger):
                     raise ValueError("model changed within a usage ledger")
 
-    def charge(self, stage, *, forward=0, train=0, prefill=0, sample=0, seconds=0.0):
+    def charge(
+        self, stage, *, forward=0, train=0, prefill=0, sample=0, seconds=0.0, candidate_rows=None
+    ):
         f, s, t = RATES[self.cfg.model]
         cost = ((forward + prefill) * f + sample * s + train * t) / 1e6
         row = dict(
@@ -139,6 +141,8 @@ class Backend:
             seconds=seconds,
             estimated_token_usd=cost,
         )
+        if candidate_rows is not None:
+            row["candidate_rows"] = candidate_rows
         self.ledger.append(row)
         if self.out:
             with (self.out / "usage.jsonl").open("a") as out:

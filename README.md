@@ -61,7 +61,7 @@ The [continuous-loss probe](docs/forecast.md) checks nonzero gradients and impro
 
 Follow the [exploratory study](docs/exploration.md) to collect random and guided edits, record continuous logit changes, fit Inkling 2 Mini, and compare correct and shuffled weight evidence on held-out prompts. Each forecast sees its input. The [blind repair exercise](docs/repair.md) uses damaged checkpoints and clean controls. The [curriculum](docs/curriculum.md) describes later editing tasks and how to check for informative rewards.
 
-The [single-neuron diagnostic](docs/weight-signal.md) uses all 3,072 signed weight coordinates at nine levels and compares exposure to new neurons with replay of the same training examples. It has separate checkpoints and its own held-out panels.
+The [single-neuron diagnostic](docs/weight-signal.md) uses all 3,072 signed weight coordinates at nine levels and compares exposure to new neurons with replay of the same training examples. It has separate checkpoints and its own held-out panels. A [shorter matched comparison](docs/matched-study.md) measures the same interventions in higher precision with 48 prompts and compares new examples with replay from a shared optimizer state.
 
 The [existing training workflow](docs/forecast.md) also accepts `--exploratory` for collection and training without a passing fixed-search screen. Exploratory records and checkpoints are excluded from confirmatory comparisons.
 

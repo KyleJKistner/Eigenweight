@@ -197,3 +197,17 @@ def test_changed_training_block_cannot_change_baseline(tmp_path, monkeypatch, na
     write(tmp_path / name, digest("wrong measurements"))
     with pytest.raises(ValueError, match="training block"):
         sr.report(tmp_path, 3, 2048)
+
+
+def test_budget_mixed_batch_sizes(tmp_path):
+    ledger = [
+        dict(stage="signal", seconds=15),
+        dict(stage="check_masked", seconds=10),
+        dict(stage="check_correct", seconds=80, candidate_rows=32),
+    ]
+    write(tmp_path / "fresh-0" / "usage.jsonl", ledger, lines=True)
+    result = sr.budget(tmp_path)
+    assert result["measured_evaluation_rows"] == 36
+    assert result["forecast"][1024]["projected_api_hours"] == pytest.approx(
+        (256 * 15 + 3072 * 2.5) / 3600
+    )

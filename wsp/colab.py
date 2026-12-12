@@ -37,6 +37,7 @@ FILES = [
     "effects_data",
     "repair",
     "weight_signal",
+    "precision",
 ]
 
 
