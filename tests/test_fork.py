@@ -281,3 +281,31 @@ def test_remote_rejects_reserved_or_unscoped_precision_shards():
     ):
         with pytest.raises(ValueError):
             env.dispatch("precision", **dict(args, **override))
+
+
+def test_gpu_replay_requires_identical_visible_weights(tmp_path):
+    from copy import deepcopy
+    from wsp.fork_summary import rescore
+
+    bank.collect(Remote(), tmp_path)
+    _, held = bank.load(tmp_path)
+    pred = np.zeros((8, 8, 2)).tolist()
+    records = {
+        arm: dict(
+            predictions={"correct": pred}, panel_hash=digest(held), ids=[g["request"] for g in held]
+        )
+        for arm in runner.ARMS
+    }
+    records["fresh"]["predictions"].update(swapped=pred, masked=pred)
+    replay = deepcopy(held)
+    original = rescore(held, replay, records)
+    replay[0]["rows"][0]["changes"][0] += 1000
+    revised = rescore(held, replay, records)
+    assert revised["forecasts"] == original["forecasts"]
+    assert (
+        revised["by_condition"]["fresh"]["centered_rmse"][0]
+        > original["by_condition"]["fresh"]["centered_rmse"][0]
+    )
+    replay[0]["rows"][0]["directions"][0] = "8" * 1024
+    with pytest.raises(ValueError, match="evidence"):
+        rescore(held, replay, records)

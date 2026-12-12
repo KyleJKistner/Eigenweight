@@ -70,3 +70,7 @@ python -m wsp.fork_summary --root "$ROOT"
 ```
 
 Inspect `selection.json` alongside the errors. It contains each panel's share of centered variance, the MSE advantage over a constant forecast when excluding each panel in turn, and counts of tied maximum predictions. The model picks the first candidate when scores tie. The zero baseline and the two fully masked signed-coordinate regressions give each candidate equal probability. In `candidates.csv` each row is a single held-out edit and each selected flag means that the model ranked the edit first by its forecast for the target. The measured effect on the protected skill follows that same choice. This decision analysis uses observed margin changes. It cannot establish that submitting any of these edits improves exact answers.
+
+## Score the same forecasts on independently measured outcomes
+
+If the run used `--source cpu` and both banks are present, use `python -m wsp.fork_summary --root "$ROOT" --gpu-replay` after the primary evaluation. The scorer checks every prompt digest, edited neuron, and encoded input under all three evidence conditions, including the direction swap. It then scores the saved CPU-study predictions against the A100 FP32 outcomes without new training or model calls. A mismatch stops this analysis. The replay tests dependence on measurement hardware. It shares the same requests and edits, so it supplies no extra examples for inference.

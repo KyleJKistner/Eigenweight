@@ -10,11 +10,11 @@ from collections import Counter
 
 import numpy as np
 
-from . import fork_balance, fork_run, split_reliability
+from . import fork_balance, fork_run, fork_data, split_reliability
 from .common import lock, read, digest
 from .fork_data import cpu_panels
 from .fork_controls import controls
-from .weight_signal import targets
+from .weight_signal import targets, inputs, compare
 
 
 def secondary(root):
@@ -141,11 +141,74 @@ def comparison(root):
     return {key: result["by_model"]["fresh"] for key, result in output.items()}
 
 
+def rescore(cpu, gpu, records):
+    """Keep forecasts fixed. Only the independent A100 outcomes may differ."""
+    from .reader import ByteTokenizer
+    from .signal_batch import TREATMENTS
+
+    if not cpu or len(cpu) != len(gpu) or set(records) != set(fork_run.ARMS):
+        raise ValueError("need matching cohorts and all four endpoints")
+    # Compare the exact text and direction bytes including scale formatting
+    # and the scale-dependent permutation used for the swap control.
+    tokenizer = ByteTokenizer()
+    for left, right in zip(cpu, gpu, strict=True):
+        ids = lambda g: (g["request"], g["case_hash"], [r["unit"] for r in g["rows"]])
+        if ids(left) != ids(right) or any(
+            inputs(left, tokenizer, t) != inputs(right, tokenizer, t) for t in TREATMENTS
+        ):
+            raise ValueError("different prompts, candidates or weight evidence")
+    predictions = {}
+    for arm, report in records.items():
+        if report["panel_hash"] != digest(cpu) or report["ids"] != [g["request"] for g in cpu]:
+            raise ValueError("misaligned source predictions")
+        for treatment, data in report["predictions"].items():
+            name = arm if treatment == "correct" else treatment
+            if name in predictions:
+                raise ValueError("ambiguous predictor")
+            predictions[name] = data
+    scores = {}
+    for name, row in compare(gpu, predictions).items():
+        scores[name] = dict(
+            centered_rmse=np.sqrt(np.mean(row["centered_mse"], axis=0)).tolist(),
+            selected_mean_delta=np.mean(row["picked"], axis=0).tolist(),
+        )
+    return dict(
+        exploratory=True,
+        unchanged_inputs=True,
+        source=digest(cpu),
+        replay=digest(gpu),
+        forecasts=digest(predictions),
+        by_condition=scores,
+    )
+
+
+def transfer(root):
+    if read(root / "design.json")["source"] != "cpu":
+        raise ValueError("this replay requires CPU-trained forecasts")
+    fork_run.score(root)
+    _, cpu = fork_data.load_reference(root / "cpu")
+    _, gpu = fork_data.load(root / "bank")
+    records = {arm: read(root / arm / "predictions.json") for arm in fork_run.ARMS}
+    result = rescore(cpu, gpu, records)
+    lock(root / "gpu-replay.json", result)
+    return result
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--root", type=Path, required=True)
     p.add_argument("--controls-only", action="store_true")
+    p.add_argument(
+        "--gpu-replay",
+        action="store_true",
+        help="Rescore frozen primary forecasts on matching A100 measurements only",
+    )
     a = p.parse_args()
+    if a.gpu_replay:
+        if a.controls_only:
+            p.error("choose one analysis")
+        print(json.dumps(transfer(a.root), indent=2))
+        return
     data = secondary(a.root)
     if not a.controls_only:
         data.update(comparison(a.root))
