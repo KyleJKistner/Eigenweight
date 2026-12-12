@@ -13,6 +13,10 @@ Smoke mode uses a frozen, randomly initialized recurrent transformer to exercise
 
 Rows are JSON objects with `request_id`, `text`, `action`, `accepted`, `score`, `endpoints`, optional `coefficient`, and `slices`. Each slice contains `values`, `role`, `layer`, `offset` and a temporary `link` shared across the unit's gate, up and output pieces. Include only observations made before proposing the action. Mark verified demonstrations, including revisions and decisions to keep, with `accepted`. See [forecasting](forecast.md) for label conventions. All attempted edits enter intermediate training.
 
+The reader uses the same target and protected channel means as hosted training for collected banks. The first two margin slots carry these means and any remaining slots are masked. Keep `design.json` beside an older `bank.jsonl` for nonstandard panel sizes.
+
+Use `python -m wsp.training --exploratory --bank runs/exploratory/bank.jsonl --config config.json --out runs/local-fit` to train an exploratory bank with any supported backbone, seed count and schedule. The Python equivalent is `fit(training_rows, "runs/local-fit", cfg, exploratory=True)`. An exploratory bank also works with the short `--smoke` check. The training report and frozen adapters carry the exploratory marker. Their checkpoint phase excludes them from the paired confirmatory evaluator.
+
 ```python
 from wsp.training import TrainConfig, fit, load_reader
 

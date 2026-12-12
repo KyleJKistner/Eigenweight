@@ -9,6 +9,7 @@ import random
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 import torch
 import tinker
@@ -16,13 +17,35 @@ import tinker
 from .common import digest, read, write, lock
 from .environment import TOOLS
 from .forecast import forecast_stats, forecast_step
-from .training import PRIMARY
+from .training import PRIMARY, apply_bank_design
+
+
+def nonconfirmatory(record):
+    """Recognize study metadata and Tinker paths, even when used without their report."""
+    if isinstance(record, dict):
+        return bool(
+            record.get("exploratory")
+            or record.get("integration")
+            or record.get("online")
+            or record.get("pre_online") is False
+            or str(record.get("study", "")).startswith("exploratory")
+            or any(
+                nonconfirmatory(record[key])
+                for key in ("state", "starting_state", "sampler", "shared", "checkpoint")
+                if key in record
+            )
+        )
+    if not record:
+        return False
+    name = Path(unquote(urlsplit(str(record)).path)).name
+    return name.startswith(("exploratory-", "explore-", "blind-repair", "integration-", "online-"))
 
 
 def bank_rows(folder):
     root = Path(folder)
     manifest = read(root / "manifest.json")
-    if digest(read(root / "design.json")) != manifest["design"]:
+    design = read(root / "design.json")
+    if digest(design) != manifest["design"]:
         raise ValueError("bank design changed")
     for file, sha in manifest["files"].items():
         if file not in ("bank.jsonl", "evaluation.jsonl", "costs.jsonl"):
@@ -34,12 +57,16 @@ def bank_rows(folder):
         raise ValueError("bank missing")
     # Do not retain numerical arrays in RAM on the tools track.
     rows = []
+    marked = design.get("small") or nonconfirmatory(design)
     with (root / "bank.jsonl").open() as f:
         for line in f:
             row = json.loads(line)
             row.pop("slices", None)
             if row.get("split") != "train":
                 raise ValueError("training bank must exclude other splits")
+            apply_bank_design(row, design)
+            if marked:
+                row["exploratory"] = True
             rows.append(row)
     if len(rows) != manifest["rows"]:
         raise ValueError("incomplete bank")
@@ -218,7 +245,7 @@ def _lengths(fmt, rows, stage, stats):
     return [ce_batch(fmt, [r], stage)[1]["positions"] for r in rows]
 
 
-def _phase(backend, client, rows, seed, stage, steps, folder, plan, stats=None):
+def _phase(backend, client, rows, seed, stage, steps, folder, plan, stats=None, *, prefix=""):
     if not steps:
         return client, []
     folder = Path(folder)
@@ -226,6 +253,8 @@ def _phase(backend, client, rows, seed, stage, steps, folder, plan, stats=None):
     state = read(path) if path.exists() else {"updates": []}
     history = state["updates"]
     if history:
+        if not prefix and nonconfirmatory(state):
+            raise ValueError("cannot resume an exploratory phase in confirmatory training")
         client = backend.new(seed, state["checkpoint"], resume=True)
     if not rows:
         raise ValueError("no training rows for " + stage)
@@ -257,7 +286,7 @@ def _phase(backend, client, rows, seed, stage, steps, folder, plan, stats=None):
             event = ce_step(backend, client, batch, stage)
         history.append(event)
         if i % plan.save_every == 0 or i == steps:
-            name = f"{stage}-{seed}-{i}"
+            name = f"{prefix}{stage}-{seed}-{i}"
             state["checkpoint"] = client.save_state(name, ttl_seconds=backend.cfg.ttl).result().path
             write(path, state)
     return client, history
@@ -272,17 +301,24 @@ def train(
     pilot=None,
     probe=None,
     integration=False,
+    exploratory=False,
     starting_state=None,
 ):
-    """The research run needs the edit gate. A bounded integration run tests plumbing only."""
+    """Keep confirmatory fits, exploratory schedules and bounded integration distinct."""
     root = Path(out)
     if any(r.get("split") != "train" for r in rows):
         raise ValueError("train split only")
+    marked = nonconfirmatory(starting_state) or any(nonconfirmatory(r) for r in rows)
+    if marked and not (integration or exploratory):
+        raise ValueError("exploratory banks or checkpoints cannot enter confirmatory training")
+    exploratory = exploratory or marked
+    prefix = "exploratory-" if exploratory else "integration-" if integration else ""
     if integration:
         if max(plan.warmup, plan.cpt, plan.forecast, plan.sft) > 4 or len(plan.seeds) > 1:
             raise ValueError("integration is limited to four steps per phase and one seed")
-    elif not (
+    elif not exploratory and not (
         pilot
+        and not nonconfirmatory(pilot)
         and pilot.get("launch")
         and pilot.get("gate", {}).get("passed")
         and pilot["gate"].get("complete")
@@ -294,12 +330,15 @@ def train(
         probe and probe.get("passed") and digest(probe["config"]) == digest(asdict(backend.cfg))
     ):
         raise ValueError("first pass the live continuous-loss calibration on this configuration")
+    stats = forecast_stats(rows)
     lock(
         root / "experiment.json",
         dict(
             backend=asdict(backend.cfg),
             schedule=asdict(plan),
             training_rows=digest(rows),
+            target_layout=stats["target_layout"],
+            exploratory=exploratory,
             pilot=digest(pilot),
             probe=digest(probe),
             integration=integration,
@@ -307,12 +346,11 @@ def train(
         ),
     )
     forecast_rows = [backend.fmt.for_forecast(r) for r in rows] if plan.forecast else []
-    stats = forecast_stats(rows)
     lock(root / "statistics.json", stats)
     verified = demonstrations(rows)
     if plan.sft and not verified:
         raise ValueError("no verified demonstrations")
-    if plan.forecast and not integration:
+    if plan.forecast and not (integration or exploratory):
         lens = _lengths(backend.fmt, forecast_rows, "direct", stats)
         for seed in plan.seeds:
             batches = (
@@ -331,6 +369,8 @@ def train(
                 raise ValueError("forecast curriculum would omit attempted edits")
     report = {
         "integration": integration,
+        "exploratory": exploratory,
+        "target_layout": stats["target_layout"],
         "seeds": {},
         "model": backend.cfg.model,
         "bank_rows": len(rows),
@@ -355,12 +395,20 @@ def train(
                     getattr(plan, phase),
                     folder,
                     plan,
+                    prefix=prefix,
                 )
             # All arms clone the exact adapter snapshot. Reset Adam for every arm.
-            path = client.save_state(f"common-{seed}", ttl_seconds=backend.cfg.ttl).result().path
+            path = (
+                client.save_state(f"{prefix}common-{seed}", ttl_seconds=backend.cfg.ttl)
+                .result()
+                .path
+            )
             lock(common, {"state": path})
             del client
-        common_path = read(common)["state"]
+        parent = read(common)
+        if not prefix and nonconfirmatory(parent):
+            raise ValueError("exploratory shared checkpoint in confirmatory training")
+        common_path = parent["state"]
         arms = report["seeds"][str(seed)] = {}
         for arm in plan.arms:
             d = folder / arm
@@ -385,21 +433,27 @@ def train(
                         d,
                         plan,
                         stats,
+                        prefix=prefix,
                     )
                 client, sft = _phase(
-                    backend, client, verified, seed + 4000, "sft", plan.sft, d, plan
+                    backend, client, verified, seed + 4000, "sft", plan.sft, d, plan, prefix=prefix
                 )
                 metrics = dict(
                     pre_online=True,
+                    exploratory=exploratory,
                     shared=common_path,
                     batch_order=digest([entry["batch_sha256"] for entry in mid + sft]),
                     positions=sum(entry["positions"] for entry in mid + sft),
                     custom_forward=sum(entry["positions"] for entry in mid),
                     measured_seconds=sum(entry["elapsed_seconds"] for entry in mid + sft),
                 )
-                lock(final, dict(**metrics, **backend.save(client, f"frozen-{arm}-{seed}")))
+                lock(final, dict(**metrics, **backend.save(client, f"{prefix}frozen-{arm}-{seed}")))
                 del client
             arms[arm] = read(final)
+            if arms[arm].get("exploratory", False) != exploratory or (
+                not prefix and nonconfirmatory(arms[arm])
+            ):
+                raise ValueError("frozen state and experiment scope disagree")
         if (
             len({(r["positions"], r["custom_forward"], r["batch_order"]) for r in arms.values()})
             != 1

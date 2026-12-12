@@ -2,7 +2,7 @@
 
 Eigenweight trains a programmer to inspect frozen neural networks, try small changes on practice cases and leave behind weights that can run independently. The experiment asks whether predicting how an intervention changes model behavior improves the programmer's edits on unfamiliar networks.
 
-**Release status** · The tools path has run end to end with Tinker and a Colab A100. Two initial 32-request development screens found zero mean improvement from fixed search. The gate for the larger comparison remains closed. The hosted calibration and short training run establish feasibility only. There is no claim of generalization or benchmark performance.
+**Release status** · The tools path has run end to end with Tinker and a Colab A100. Two initial 32-request development screens found zero mean improvement from fixed search. The gate for the larger comparison remains closed. Exploratory forecasting and blind repair can proceed independently. A first short Mini fit did not beat a zero-change forecast on held-out requests. There is no claim of generalization or benchmark performance.
 
 ## Architecture
 
@@ -57,6 +57,12 @@ Stop the assigned session when finished, including after an interrupted command.
 
 The [continuous-loss probe](docs/forecast.md) checks nonzero gradients and improvement on two disposable examples before the live forecast stage. It reads two next-token log probabilities per scalar position and trains their difference against a standardized real-valued target. The small integration run creates fresh state and performs one update each of continued pretraining, tool warm-up, direct plus effects forecasting and supervised imitation. It then saves, reopens and samples the adapter on a reduced development panel. This run is excluded from the primary comparison.
 
+## Exploratory forecasting and repair
+
+Follow the [exploratory study](docs/exploration.md) to collect random and guided edits, record continuous logit changes, fit Inkling 2 Mini, and compare correct and shuffled weight evidence on held-out prompts. Each forecast sees its input. The [blind repair exercise](docs/repair.md) uses damaged checkpoints and clean controls. The [curriculum](docs/curriculum.md) describes later editing tasks and how to check for informative rewards.
+
+The [existing training workflow](docs/forecast.md) also accepts `--exploratory` for collection and training without a passing fixed-search screen. Exploratory records and checkpoints are excluded from confirmatory comparisons.
+
 ## Development and decision rules
 
 Run the [frozen pilot](docs/pilot-design.md) in a deployed session. The repeat below changes the subject prompt format on fresh draws after a failed first screen. Keep the results separate.
@@ -68,7 +74,7 @@ wsp pilot --session eigenweight --seed 43128 --chat --out runs/chat
 
 Require fixed search to beat both no change and matched random by at least three points, with a positive lower paired 90% bound for both contrasts. A small pilot cannot pass. Retain every request, invalid program and abstention. Before a private evaluation set the time limit to twice the development baseline's 95th percentile, including transfers and tool delays. Lock the same time, read, trial, decoding and token limits across compared arms. Measure complete interactive episodes for that calibration. One-call pilot timings cover a different workload.
 
-### Conditional research run
+### Confirmatory research run
 
 These commands require a passing plain-format pilot. Use `--chat` on collection and evaluation for a passing chat-format design. Collection checksums four-request shards locally and resumes in the same directory. Plan for substantial disk and GPU use. The full bank contains 1,024 requests, 8,192 proposals and one keep alternative per request.
 

@@ -18,7 +18,7 @@ from wsp.forecast import (
     probe_tokens,
 )
 from wsp.reader import ByteTokenizer
-from wsp.training import PRIMARY, effect_targets
+from wsp.training import PRIMARY, effect_targets, label_tensor
 
 
 def rows():
@@ -50,6 +50,34 @@ def test_effect_map_and_standardization():
     assert stats["effects"][0][0] == pytest.approx([1.5, 2.0, 2.0, 6.0, 3.0])
     assert stats["endpoints"][0][0] == pytest.approx([1.5, 3.5, 4.0, 1.0, 2.0])
     assert stats["effects"][1][0] == pytest.approx([0.5, 1.0, 1.0, 1.0, 1.0])
+
+
+@pytest.mark.parametrize("counts", [(8, 4), (2, 2)])
+def test_banked_auxiliaries_predict_skill_means_not_case_indices(counts):
+    # Blind the inputs to case order. Both label paths should be invariant.
+    n, m = counts
+    target = [[i, i + 1, i - 1, i + 2, i + 3] for i in range(n)]
+    guard = [[i, i - 3, i, i - 4, i - 5] for i in range(m)]
+    legacy = dict(rows()[1], trial=7, source="guided", endpoints=target + guard)
+    current = dict(legacy, margin_counts=counts, endpoints=target[::-1] + guard[::-1])
+    stats = forecast_stats([current])
+    assert forecast_stats([legacy]) == stats
+    assert stats["slots"] == 2 and stats["target_layout"] == "skill_means_v1"
+    assert stats["effects"][0] == [[(n - 1) / 2, 1, -1, -2, -2], [(m - 1) / 2, -3, 0, 1, 2]]
+    for effects in (True, False):
+        labels, mask = label_tensor(legacy, effects, 2)
+        key = "effects" if effects else "endpoints"
+        assert mask.all() and labels.tolist() == stats[key][0]
+    failed = dict(current, endpoints=[])
+    assert not label_tensor(failed, True, 2)[1].any()
+    assert forecast_stats([failed])["slots"] == 2
+    assert forecast_batch(ByteTokenizer(), [current, failed], stats)[2]["probe_count"] == 11
+    with pytest.raises(ValueError, match="target layout"):
+        forecast_loss([current], forecast_stats(rows()), "effects", [])
+    with pytest.raises(ValueError, match="counts"):
+        forecast_stats([dict(current, endpoints=guard)])
+    with pytest.raises(ValueError, match="mix"):
+        forecast_stats([legacy, rows()[1]])
 
 
 def test_prompt_is_label_blind_and_preserves_rendered_prefix():

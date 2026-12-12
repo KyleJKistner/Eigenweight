@@ -27,6 +27,7 @@ class ChatSubject:
             "margins",
             "paired",
             "discover",
+            "activity",
             "generate_response",
         ):
 

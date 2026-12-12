@@ -13,7 +13,7 @@ import time
 
 import torch
 
-from .training import PRIMARY, label_tensor, training_stats
+from .training import PRIMARY, label_tensor, target_layout, training_stats
 
 DEFAULT_MODEL = "thinkingmachines/Inkling-2-Mini:peft:65536:free"
 
@@ -22,9 +22,11 @@ def forecast_stats(rows):
     """Freeze z-score statistics and a common panel width on the training bank."""
     rows = list(rows)
     _train_only(rows)
-    width = max((len(row.get("endpoints", ())) for row in rows), default=0)
+    layout = target_layout(rows)
+    width = 2 if layout == "skill_means_v1" else max(len(row.get("endpoints", ())) for row in rows)
     stats = training_stats(rows, width)
     return {
+        "target_layout": layout,
         "slots": width,
         "score": list(stats["score"]),
         "count": len(rows),
@@ -122,6 +124,10 @@ def forecast_batch(tokenizer, rows, stats, context=4096):
 def _targets(rows, stats, arm):
     if arm not in PRIMARY:
         raise ValueError(f"expected one of {PRIMARY}")
+    if any(r.get("endpoints") for r in rows) and target_layout(rows) != stats.get(
+        "target_layout", "explicit_slots"
+    ):
+        raise ValueError("forecast statistics and target layout do not match")
     mean, std = stats["score"]
     direct = torch.tensor([(r["score"] - mean) / std for r in rows], dtype=torch.float32)
     slots = stats["slots"]

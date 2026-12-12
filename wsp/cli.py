@@ -9,6 +9,7 @@ from pathlib import Path
 
 from .common import digest, lock, read, write
 from .panels import PILOT_SEED, QWEN_SHA
+from .stages import nonconfirmatory
 from .tasks import TASKS, requests
 from .tinker_backend import Backend, Config, MINI, play
 
@@ -104,6 +105,12 @@ def options():
         if name == "collect":
             q.add_argument("--subject-id")
             q.add_argument("--pilot", type=Path)
+        if name in ("collect", "train"):
+            q.add_argument(
+                "--exploratory",
+                action="store_true",
+                help="allow exploratory work without a passing pilot, excluded from confirmation",
+            )
         if name == "probe":
             q.add_argument("--steps", type=int, default=4)
         if name == "pilot":
@@ -184,45 +191,67 @@ def _collect(a, env):
     from .colab import Colab
 
     n = draw_count(a, 256)
-    if not a.small and not (
-        a.pilot
-        and read(a.pilot).get("launch")
-        and read(a.pilot).get("rendering") == ("chat" if a.chat else "plain")
-    ):
-        raise ValueError("the research bank requires a passing screen")
-    draws = requests("train", a.seed, n)
     rendering = "chat" if a.chat else "plain"
+    if not a.small and not a.exploratory:
+        pilot = read(a.pilot) if a.pilot else {}
+        if nonconfirmatory(pilot) or not (
+            pilot.get("launch") and pilot.get("rendering") == rendering
+        ):
+            raise ValueError(
+                "confirmatory collection requires a passing screen or use --exploratory"
+            )
+    draws = requests("train", a.seed, n)
     if isinstance(env, Colab):
-        return collect_remote(env, draws, a.out, rendering=rendering, small=a.small)
+        return collect_remote(
+            env, draws, a.out, rendering=rendering, small=a.small, exploratory=a.exploratory
+        )
     return env.call(
         "collect",
         requests=[asdict(r) for r in draws],
         subject_id=(a.subject_id or a.subject) + ":" + rendering,
         out=str(a.out),
         small=a.small,
+        exploratory=a.exploratory,
     )
 
 
-def _eval(a, b, env):
+def _evaluation_sources(a):
+    """Check all arms before opening a subject session or sampling any requests."""
+    if a.small and a.split in ("test", "replicate"):
+        raise ValueError("use development draws for smoke evaluations")
+    if a.training and a.sampler:
+        raise ValueError("choose a single sampler or paired training report")
+    runs = read(a.training) if a.training else {}
+    grid = runs.get("seeds", {str(a.seed): {"single": {"sampler": a.sampler}}})
+    exploratory = nonconfirmatory(runs) or any(
+        nonconfirmatory(ckpt) for arms in grid.values() for ckpt in arms.values()
+    )
+    if exploratory and a.split in ("test", "replicate"):
+        raise ValueError("exploratory checkpoints cannot enter confirmatory evaluation")
+    if a.training and not runs.get("seeds"):
+        raise ValueError("expected a paired training report, use --sampler for a single checkpoint")
+    return runs, grid, exploratory
+
+
+def _eval(a, b, env, *, sources=None):
     from .tasks import swap, HELD_OUT
     from .stats import lineages
     from .colab import Colab
     from .rendering import fingerprint
 
+    runs, grid, exploratory = sources or _evaluation_sources(a)
     if isinstance(env, Colab):
         machine = env.call("info")
         weight_hash = machine["subject"]
     else:
         weight_hash = fingerprint(a.subject)
         machine = {k: v for k, v in env.subject.spec.items() if k != "model_path"}
-    if a.small and a.split in ("test", "replicate"):
-        raise ValueError("use development draws for smoke evaluations")
-    if a.training and a.sampler:
-        raise ValueError("choose a single sampler or paired training report")
     if a.split in ("test", "replicate") and not a.small:
         if not a.power_plan:
             raise ValueError("lock lineages and power before private tests")
         power = read(a.power_plan)
+        if nonconfirmatory(power):
+            raise ValueError("exploratory plan cannot authorize private tests")
         if power["checksum"] != digest({k: v for k, v in power.items() if k != "checksum"}):
             raise ValueError("changed plan")
         lineages(power["manifest"])
@@ -231,10 +260,8 @@ def _eval(a, b, env):
             for r in power["manifest"]
         ):
             raise ValueError("unregistered lineage")
-    runs = read(a.training) if a.training else {}
-    if runs and (runs["integration"] and not a.small or runs["model"] != b.cfg.model):
+    if runs and (runs.get("integration") and not a.small or runs["model"] != b.cfg.model):
         raise ValueError("model mismatch or integration-only checkpoint")
-    grid = runs.get("seeds", {str(a.seed): {"single": {"sampler": a.sampler}}})
     draws = requests(
         a.split, a.seed, draw_count(a), TASKS + HELD_OUT if a.split == "ood" else TASKS
     )
@@ -253,6 +280,7 @@ def _eval(a, b, env):
         a.out / "design.json",
         dict(
             grid=grid,
+            exploratory=exploratory,
             draws=draws,
             subject=a.subject_id,
             subject_sha256=weight_hash,
@@ -285,6 +313,7 @@ def _eval(a, b, env):
                 rows.append(
                     dict(
                         system=a.track,
+                        exploratory=exploratory,
                         split="smoke" if a.small else a.split,
                         subject=a.subject_id,
                         subject_sha256=weight_hash,
@@ -334,6 +363,8 @@ def run(a):
         from .forecast import forecast_stats, forecast_batch
         from .tinker_backend import Format
 
+        if cmd == "train" and not a.exploratory and nonconfirmatory(a.state):
+            raise ValueError("exploratory checkpoint cannot enter confirmatory training")
         rows = bank_rows(a.bank)
         if cmd == "prepare":
             f = Format(cfg)
@@ -356,10 +387,13 @@ def run(a):
                 sft=ce_batch(f, accepted[:4], "sft")[1] if accepted else None,
             )
         testing = cmd == "integration"
-        if not testing:
+        exploratory = cmd == "train" and a.exploratory
+        if not (testing or exploratory):
             design = read(a.bank / "design.json")
+            if nonconfirmatory(design):
+                raise ValueError("exploratory banks cannot enter confirmatory training")
             if design["small"]:
-                raise ValueError("reduced bank is only for integration")
+                raise ValueError("reduced bank requires --exploratory or integration")
             if not a.pilot or not design["subject_id"].endswith(":" + read(a.pilot)["rendering"]):
                 raise ValueError("pilot and training subject rendering must match")
         plan = (
@@ -384,8 +418,10 @@ def run(a):
                 batch_size=a.sequences,
             )
         )
-        b = Backend(cfg, out=a.out)
         probe_path = a.probe or a.out / "probe.json"
+        if plan.forecast and not testing and not probe_path.is_file():
+            raise ValueError("forecasting requires a passing calibration report via --probe")
+        b = Backend(cfg, out=a.out)
         probe = read(probe_path) if probe_path.exists() else b.probe() if testing else None
         result = train(
             b,
@@ -395,6 +431,7 @@ def run(a):
             pilot=read(a.pilot) if a.pilot else None,
             probe=probe,
             integration=testing,
+            exploratory=exploratory,
             starting_state=a.state,
         )
         if testing:
@@ -406,6 +443,7 @@ def run(a):
                 write(a.out / "episode.json", trial)
                 result.update(decision=trial["decision"], usage=b.totals())
         return result
+    sources = _evaluation_sources(a) if cmd == "evaluate" else None
     b = Backend(cfg, out=a.out)
     if cmd == "probe":
         result = b.probe(a.steps)
@@ -414,7 +452,7 @@ def run(a):
         if cmd == "pilot":
             return _pilot(a, b, env)
         if cmd == "evaluate":
-            return _eval(a, b, env)
+            return _eval(a, b, env, sources=sources)
         if cmd == "online":
             from .online import online_compare
 

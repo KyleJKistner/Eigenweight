@@ -58,19 +58,66 @@ def effect_targets(values):
     raise ValueError("endpoints must be [m,edited] or [m,a,b,j,c]")
 
 
+def apply_bank_design(row, design):
+    """Fill missing legacy metadata from the surrounding collection design."""
+    if design.get("exploratory"):
+        row.setdefault("exploratory", True)
+    if row.get("exploratory", False) != design.get("exploratory", False):
+        raise ValueError("exploratory marker disagrees with the locked bank design")
+    if sizes := design.get("sizes", {}).get("margin"):
+        counts = sizes[::2]
+        if row.setdefault("margin_counts", counts) != counts:
+            raise ValueError("margin counts disagree with the locked bank design")
+
+
+def _margin_counts(row):
+    """Banks store target cases first, then protected cases, without their prompts."""
+    n = len(row.get("endpoints", ()))
+    if "margin_counts" in row:
+        counts = row["margin_counts"]
+    elif "trial" in row and row.get("source") in ("random", "guided", "keep"):
+        # Banks collected before the counts were recorded used exactly two layouts.
+        if n not in (0, 4, 12):
+            raise ValueError("unknown legacy bank margin layout")
+        counts = (2, 2) if n == 4 else (8, 4)
+    else:
+        return None
+    if (
+        not isinstance(counts, (list, tuple))
+        or len(counts) != 2
+        or any(type(i) is not int or i < 1 for i in counts)
+        or n not in (0, sum(counts))
+    ):
+        raise ValueError("expected target and protected margin counts in panel order")
+    return counts
+
+
+def target_layout(rows):
+    grouped = {_margin_counts(r) is not None for r in rows}
+    if len(grouped) > 1:
+        raise ValueError("cannot mix bank skill means and explicit example slots")
+    return "skill_means_v1" if any(grouped) else "explicit_slots"
+
+
 def label_tensor(row, effects, slots):
+    """Average measured channels within each skill when case prompts are absent."""
     result = torch.zeros((slots, 5), dtype=torch.float64)
     valid = torch.zeros((slots, 5), dtype=torch.bool)
-    for i, raw in enumerate(row.get("endpoints", ())):
+    raw = row.get("endpoints", ())
+    counts = _margin_counts(row)
+    groups = (raw[: counts[0]], raw[counts[0] :]) if counts else ([v] for v in raw)
+    for i, group in enumerate(groups):
         if i >= slots:
             raise ValueError("increase max_targets")
-        if not raw:
+        observations = [v for v in group if v]
+        if not observations:
             continue
-        encoded = effect_targets(raw)
-        if not effects:
-            encoded = raw
-        result[i, : len(raw)] = torch.tensor(encoded, dtype=torch.float64)
-        valid[i, : len(raw)] = True
+        if len({len(v) for v in observations}) != 1 or len(observations[0]) not in (2, 5):
+            raise ValueError("expected one consistent endpoint layout per skill")
+        vectors = [effect_targets(v) for v in observations] if effects else observations
+        means = [math.fsum(col) / len(vectors) for col in zip(*vectors, strict=True)]
+        result[i, : len(means)] = torch.tensor(means, dtype=torch.float64)
+        valid[i, : len(means)] = True
     if not result.isfinite().all():
         raise ValueError("nonfinite execution labels")
     return result, valid
@@ -364,11 +411,15 @@ def _digest(rows, cfg=None):
     return h.hexdigest()
 
 
-def fit(rows, out_dir, cfg: TrainConfig, *, probes=None):
+def fit(rows, out_dir, cfg: TrainConfig, *, probes=None, smoke=False, exploratory=False):
     """Clone exactly one warmed state per seed, then replay a fixed curriculum."""
     rows = list(rows)
     if not rows or any(r.get("split", "train") not in ("train", "training") for r in rows):
         raise ValueError("training rows only")
+    marked = any(r.get("exploratory") for r in rows)
+    if marked and not (exploratory or (smoke and cfg.backbone == "tiny" and len(cfg.seeds) == 1)):
+        raise ValueError("exploratory banks require --exploratory or a local smoke test")
+    exploratory = exploratory or marked
     if any(not isinstance(r["action"], str) or not r["action"] for r in rows):
         raise ValueError("serialize each action or failed attempt")
     accepted = [r for r in rows if r["accepted"]]
@@ -377,9 +428,16 @@ def fit(rows, out_dir, cfg: TrainConfig, *, probes=None):
     stats = training_stats(rows, cfg.max_targets)
     root = Path(out_dir).resolve()
     root.mkdir(exist_ok=True, parents=True)
-    run_id = _digest(rows, cfg)
+    layout = target_layout(rows)
+    scope = {"layout": layout, "smoke": smoke}
+    if exploratory:
+        scope["exploratory"] = True
+    run_id = _digest([scope, *rows], cfg)
     report = {
         "config": asdict(cfg),
+        "target_layout": layout,
+        "exploratory": exploratory,
+        "smoke": smoke,
         "run_id": run_id,
         "bank_sha256": _digest(rows),
         "requests": len({r["request_id"] for r in rows}),
@@ -437,7 +495,14 @@ def fit(rows, out_dir, cfg: TrainConfig, *, probes=None):
             info["after_supervised"] = retention(model, probes)
             path = d / f"{arm}.frozen.pt"
             save_state(
-                path, model, arm=arm, seed=seed, run_id=run_id, phase="pre_online", stats=stats
+                path,
+                model,
+                arm=arm,
+                seed=seed,
+                run_id=run_id,
+                phase="exploratory" if exploratory else "pre_online",
+                exploratory=exploratory,
+                stats=stats,
             )
             report["checkpoints"][arm][str(seed)] = str(path)
         for phase in ("intermediate", "supervised"):
@@ -647,6 +712,11 @@ def main():
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--config", type=Path, help="JSON TrainConfig")
     p.add_argument("--smoke", action="store_true")
+    p.add_argument(
+        "--exploratory",
+        action="store_true",
+        help="allow exploratory banks and exclude the resulting fit from confirmation",
+    )
     args = p.parse_args()
     if args.config and args.smoke:
         p.error("choose a config or --smoke")
@@ -660,7 +730,12 @@ def main():
     else:
         cfg = TrainConfig(backbone=TML, device="cuda", pack=True)
     rows = [json.loads(line) for line in args.bank.read_text().splitlines() if line.strip()]
-    run = fit(rows, args.out, cfg)
+    design_path = args.bank.with_name("design.json")
+    if args.bank.name == "bank.jsonl" and design_path.is_file():
+        design = json.loads(design_path.read_text())
+        for row in rows:
+            apply_bank_design(row, design)
+    run = fit(rows, args.out, cfg, smoke=args.smoke, exploratory=args.exploratory)
     print(json.dumps(run["checkpoints"], indent=2))
 
 

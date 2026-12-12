@@ -228,6 +228,101 @@ def test_policy_feedback_and_cleanup(subject):
     assert result["meter"]["reads"] == 32 and result["meter"]["submitted"]
 
 
+def test_exploratory_training_and_evaluation_scope(tmp_path, monkeypatch, subject):
+    from wsp import cli
+    from wsp.bank import _checksum, _records
+    from wsp.common import digest, read, write
+
+    # A reduced, pre-marker bank with a nonstandard margin panel.
+    root, out = tmp_path / "bank", tmp_path / "fit"
+    design = {"exploratory": True, "small": True, "sizes": {"margin": [3, 0, 2]}}
+    rows = [
+        dict(
+            request_id=str(i),
+            text="Lookup",
+            action="keep()",
+            accepted=False,
+            score=i,
+            endpoints=[[1.0, 2.0]] * 5,
+            split="train",
+            source="keep",
+            trial=9,
+        )
+        for i in range(30)
+    ]
+    write(root / "design.json", design)
+    write(root / "bank.jsonl", rows, lines=True)
+    write(
+        root / "manifest.json",
+        {
+            "design": digest(design),
+            "rows": len(rows),
+            "files": {"bank.jsonl": _checksum(root / "bank.jsonl")},
+        },
+    )
+    svc = Service()
+    b = Backend(out=out, service=svc)
+    monkeypatch.setattr(cli, "Backend", lambda *args, **kwargs: b)
+    args = cli.options().parse_args(
+        [
+            "train",
+            "--bank",
+            str(root),
+            "--out",
+            str(out),
+            "--exploratory",
+            "--warmup",
+            "0",
+            "--forecast",
+            "1",
+            "--sft",
+            "0",
+            "--seeds",
+            "1",
+            "2",
+            "--arms",
+            "effects",
+            "--sequences",
+            "1",
+        ]
+    )
+    with pytest.raises(ValueError, match="calibration"):
+        cli.run(args)
+    assert svc.client.steps == 0
+    write(out / "probe.json", {"passed": True, "config": asdict(b.cfg)})
+    data = cli.run(args)
+    assert svc.client.steps == 2 and data["exploratory"] and not data["integration"]
+    assert data["target_layout"] == "skill_means_v1"
+    assert read(out / "experiment.json")["exploratory"]
+    ckpt = read(out / "1/effects/frozen.json")
+    assert ckpt["exploratory"] and "/exploratory-" in ckpt["sampler"]
+    with pytest.raises(ValueError, match="exploratory"):
+        stages.train(b, rows, tmp_path / "blocked", starting_state=ckpt["state"])
+    for mode, value in [("--training", str(out / "training.json")), ("--sampler", ckpt["sampler"])]:
+        evaluate = cli.options().parse_args(
+            [
+                "evaluate",
+                "--subject",
+                "tiny",
+                "--subject-id",
+                "tiny",
+                "--seconds",
+                "10",
+                "--split",
+                "test",
+                mode,
+                value,
+            ]
+        )
+        with pytest.raises(ValueError, match="exploratory"):
+            cli._eval(evaluate, b, environment.Environment(subject))
+    evaluate.split, evaluate.small, evaluate.out = "dev", True, tmp_path / "dev"
+    b.sampler = lambda path: None
+    b.sample = lambda *args: {"action": "keep()", "tokens": [4], "stop": "stop"}
+    assert cli._eval(evaluate, b, environment.Environment(subject))["rows"] == 4
+    assert all(r["exploratory"] for r in _records(evaluate.out / "scores.jsonl"))
+
+
 def test_live_submission_syntax_and_invalid_turns(subject):
     req = requests("dev")[0]
     ep = environment.Episode(subject, req, small=True)
@@ -243,6 +338,113 @@ def test_live_submission_syntax_and_invalid_turns(subject):
     # A prefix cannot be discarded to evade the kernel.
     bad = ep.turn("import os\nsubmit(1)", 30, 10)
     assert bad["done"] and bad["result"]["decision"]["status"] == "invalid"
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "explore-132",
+        "explore-132-10",
+        "blind-repair",
+        "exploratory-frozen-effects-1",
+        "integration-frozen-direct-1",
+        "online-123-policy_gradient-5",
+    ],
+)
+def test_reserved_names_block_private_use_before_backend(name, tmp_path, monkeypatch):
+    from wsp import cli
+
+    monkeypatch.setattr(cli, "Backend", lambda *a, **kw: pytest.fail("unexpected client creation"))
+    parser = cli.options()
+    state = f"tinker://study/weights/{name}"
+    with pytest.raises(ValueError, match="exploratory"):
+        stages.train(None, [], tmp_path, starting_state=state)
+    with pytest.raises(ValueError, match="exploratory"):
+        cli.run(parser.parse_args(["train", "--bank", str(tmp_path), "--state", state]))
+    sampler = f"tinker://study/sampler_weights/{name}"
+    args = parser.parse_args(
+        [
+            "evaluate",
+            "--subject",
+            "tiny",
+            "--subject-id",
+            "tiny",
+            "--seconds",
+            "10",
+            "--sampler",
+            sampler,
+        ]
+    )
+    assert cli._evaluation_sources(args)[2]
+    for split in ("test", "replicate"):
+        args.split = split
+        with pytest.raises(ValueError, match="exploratory"):
+            cli.run(args)
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {"study": "exploratory_repair"},
+        {"study": "exploratory"},
+        {"state": "tinker://study/weights/explore-9-5"},
+        {"shared": "tinker://study/weights/blind-repair"},
+        {"checkpoint": {"state": "tinker://study/weights/explore-2-1"}},
+        {"pre_online": False},
+    ],
+)
+def test_one_exploratory_parent_marks_whole_grid(metadata, tmp_path):
+    from wsp import cli
+    from wsp.common import write
+
+    path = tmp_path / "training.json"
+    args = Bag(training=path, sampler=None, seed=0, small=False, split="test")
+    arms = {
+        "direct": {"sampler": "tinker://model/sampler_weights/frozen-direct-1"},
+        "effects": {"sampler": "tinker://model/sampler_weights/frozen-effects-1"},
+    }
+    write(path, {"seeds": {"1": arms}})
+    assert not cli._evaluation_sources(args)[2]
+    arms["effects"].update(metadata)
+    write(path, {"seeds": {"1": arms}})
+    with pytest.raises(ValueError, match="exploratory"):
+        cli._evaluation_sources(args)
+    args.split = "dev"
+    assert cli._evaluation_sources(args)[2]
+
+
+@pytest.mark.parametrize("resume", ["common", "phase", "frozen"])
+def test_confirmatory_resume_rejects_exploratory_ancestors(tmp_path, resume):
+    from wsp.common import write
+
+    b = Backend(out=tmp_path, service=Service())
+    rows = [
+        {
+            "split": "train",
+            "request_id": "r",
+            "text": "copy",
+            "action": "keep()",
+            "accepted": True,
+            "score": 0.0,
+            "endpoints": [],
+        }
+    ]
+    pilot = {
+        "model": b.cfg.model,
+        "launch": True,
+        "rendering": "plain",
+        "gate": {"complete": True, "passed": True},
+    }
+    plan = stages.Schedule(seeds=(0,), arms=("direct",), warmup=0, forecast=0, sft=1)
+    bad = "tinker://model/weights/blind-repair"
+    write(tmp_path / "0/common.json", {"state": bad if resume == "common" else "common-0"})
+    if resume == "phase":
+        write(tmp_path / "0/direct/sft.json", {"updates": [{}], "checkpoint": bad})
+    if resume == "frozen":
+        write(tmp_path / "0/direct/frozen.json", {"state": bad, "sampler": "frozen-direct-0"})
+    with pytest.raises(ValueError, match="exploratory|scope disagree"):
+        stages.train(b, rows, tmp_path, plan, pilot=pilot)
+    assert b.service.client.steps == 0
 
 
 def test_restart_uses_latest_phase_only(tmp_path):

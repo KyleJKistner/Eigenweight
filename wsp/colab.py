@@ -34,6 +34,8 @@ FILES = [
     "rendering",
     "pilot",
     "remote",
+    "effects_data",
+    "repair",
 ]
 
 
@@ -96,7 +98,8 @@ class Colab:
                     z.write(root / (stem + ".py"), "wsp/" + stem + ".py")
             self.command("upload", str(bundle), "/content/eigenweight.zip")
         # Never restart an existing kernel or overwrite a resident environment.
-        return self._execute(f"""
+        nonce = uuid.uuid4().hex
+        script = f"""
 import zipfile
 import sys, subprocess, tempfile
 if 'eigenweight_service' in globals():
@@ -108,8 +111,23 @@ sys.path.insert(0,root)
 subprocess.check_call([sys.executable,'-m','pip','install','-q','transformers==4.57.6','accelerate>=1.0','safetensors>=0.5'])
 from wsp.remote import Service
 eigenweight_service=Service({int(batch_size)}, *{spec!r})
+eigenweight_service.deployment_id={nonce!r}
 print(eigenweight_service.info,flush=True)
-""")
+"""
+        try:
+            return self._execute(script)
+        except (RuntimeError, subprocess.TimeoutExpired, ConnectionError) as error:
+            # If the WebSocket dropped during a long startup, reconnect
+            # without launching another model or adopting another session.
+            try:
+                probe = self._execute(
+                    "print(getattr(globals().get('eigenweight_service'),'deployment_id',None))"
+                )
+                if nonce in probe:
+                    return canonical(self.call("info"))
+            except (RuntimeError, subprocess.TimeoutExpired, ConnectionError):
+                pass
+            raise error
 
     def call(self, method, **payload):
         request = base64.b64encode(canonical([method, payload]).encode()).decode()

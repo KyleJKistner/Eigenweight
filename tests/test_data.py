@@ -82,6 +82,7 @@ def test_score():
 def test_pilot():
     rows = [dict(task=t, search=5, random=2, no_change=0) for t in TASKS for _ in range(8)]
     assert pilot_gate(rows)["passed"] and not pilot_gate(rows[1:])["passed"]
+    assert not pilot_gate([dict(rows[0], exploratory=True), *rows[1:]])["passed"]
     for r in rows[:4]:
         r.update(search=-50, random=-54)
     assert not pilot_gate(rows)["passed"]
@@ -121,7 +122,13 @@ def test_power(tmp_path):
     manifest = [dict(id=k, split="dev" if k in "ab" else "test") for k in "abcde"]
     manifest[-1]["parents"] = ["d"]
     plan = lock_power(_rows("dev", "ab"), manifest, tmp_path / "plan.json")
+    dev = _rows("dev", "ab")
+    dev[0]["exploratory"] = True
+    with pytest.raises(ValueError, match="exploratory"):
+        lock_power(dev, manifest, tmp_path / "exploratory.json")
     rows = _rows("test", "cde")
+    with pytest.raises(ValueError, match="exploratory"):
+        primary([dict(rows[0], exploratory=True), *rows[1:]], plan)
     result = primary(rows, plan)
     assert result["effects_minus_direct"]["at_least_five"]
     assert result["effects_minus_direct"]["n"] == 2

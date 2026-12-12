@@ -84,7 +84,19 @@ class Service:
             return self.info
         if method == "info":
             return self.info
-        if method in ("archive", "controls", "collect", "pilot_code"):
+        if method in ("repair_collect", "repair_prompts", "repair_evaluate"):
+            from .repair import Repair
+
+            config = p.pop("config")
+            if not hasattr(self, "repair") or self.repair_config != (self.chat, config):
+                self.repair = Repair(self.worker, **config)
+                self.repair_config = (self.chat, config)
+            return {
+                "repair_collect": self.repair.collect,
+                "repair_prompts": self.repair.prompts,
+                "repair_evaluate": self.repair.evaluate,
+            }[method](**p)
+        if method in ("archive", "controls", "collect", "pilot_code", "effects"):
             key = "folder" if method in ("archive", "pilot_code") else "out"
             data_path = Path(p[key]).resolve()
             if data_path.parent != Path("/content") or not data_path.name.startswith(
@@ -94,6 +106,10 @@ class Service:
             p[key] = str(data_path)
         if method == "archive":
             return shutil.make_archive(p["folder"], "zip", p["folder"])
+        if method == "effects":
+            from .effects_data import collect_block
+
+            return collect_block(self.worker, self.info, **p)
         if method == "pilot_code":
             from .pilot import code_control
 

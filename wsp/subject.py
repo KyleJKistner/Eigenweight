@@ -270,6 +270,35 @@ class Subject:
         with self.applied(patch) if patch is not None else nullcontext():
             return self._margins(cases)
 
+    @torch.inference_mode()
+    def activity(self, cases, layers):
+        """Rank MLP outputs on discovery prompts alone. Never see evaluation answers."""
+        if not cases or not layers or len(set(layers)) != len(layers):
+            raise ValueError("empty discovery or duplicate layers")
+        records = {layer: [] for layer in layers}
+        handles = []
+        try:
+            for layer in layers:
+                target = self.model.model.layers[layer].mlp.down_proj
+
+                def capture(module, args, layer=layer):
+                    records[layer].append(args[0][:, -1].float().abs().cpu())
+
+                handles.append(target.register_forward_pre_hook(capture))
+            for i in range(0, len(cases), self.batch_size):
+                batch = [self._encode(_field(c, "prompt")) for c in cases[i : i + self.batch_size]]
+                self._forward(*self._inputs(batch))
+        finally:
+            for handle in handles:
+                handle.remove()
+        return [
+            (
+                torch.cat(records[layer]).mean(0)
+                * self.model.model.layers[layer].mlp.down_proj.weight.float().norm(dim=0).cpu()
+            ).tolist()
+            for layer in layers
+        ]
+
     def _deletion(self, patch):
         from .patches import InvalidPatch
 

@@ -133,7 +133,7 @@ def _row(store, request, subject_id, stock, history, slices, patch, source, prob
     }
 
 
-def _explore(subject, request, subject_id, practice, discovery, logs, costs):
+def _explore(subject, request, subject_id, practice, discovery, logs, costs, metadata):
     """Freeze a trajectory using *only* the public practice/discovery side."""
     budget = Budget()
     logs["discovery"] = []
@@ -148,6 +148,7 @@ def _explore(subject, request, subject_id, practice, discovery, logs, costs):
         patch, source, prob = next(stream)
         slices = _slices(store, patch)
         row = _row(store, request, subject_id, stock, history, slices, patch, source, prob)
+        row.update(metadata)
         program = row["action"]
         budget.charge("calls", 1, 8)
         # The offline sampler emits Python directly. Conservatively charge one
@@ -183,6 +184,7 @@ def _explore(subject, request, subject_id, practice, discovery, logs, costs):
     # Include KEEP as its own counterfactual submission. It sees exactly the
     # same history that was available when the final choice was made.
     keep = _row(store, request, subject_id, stock, history, slices, [], "keep", None)
+    keep.update(metadata)
     selected = keep if choice is None else attempts[choice][0]
     budget.reply(len(keep["text"].encode()) + slots, len(selected["action"].encode()))
     logs["practice_choice"] = choice + 1 if choice is not None else "keep"
@@ -252,14 +254,18 @@ def _controls(subject, request, reward, stock, attempts, costs):
     return out, store.budget.record()
 
 
-def _one(subject, request, subject_id, sizes, controls):
+def _one(subject, request, subject_id, sizes, controls, exploratory=False):
     start = monotonic()
     costs = _Ledger()
     logs = {"request_id": request.id, "trials": []}
     practice = tasks.panels(request, "practice")
     discovery = tasks.panel(request, "discovery", sizes["discovery"][0])
+    # Counts are fixed before execution. No individual margin prompts are policy inputs.
+    metadata = {"margin_counts": [sizes["margin"][0], sizes["margin"][2]]}
+    if exploratory:
+        metadata["exploratory"] = True
     attempts, keep, budget = _explore(
-        subject, request, subject_id, practice, discovery, logs, costs
+        subject, request, subject_id, practice, discovery, logs, costs, metadata
     )
     # The locked history above cannot see any of these labels.
     reward = tasks.panels(request, "reward", sizes["reward"])
@@ -355,11 +361,14 @@ def _sizes(requests, small):
     }
 
 
-def collect(subject, requests, out, small=False, subject_id="subject", *, controls=None):
+def collect(
+    subject, requests, out, small=False, subject_id="subject", *, controls=None, exploratory=False
+):
     """Collect or resume a locked training bank. Prefer an independent Verifier.
 
     Pass the pinned checkpoint identity as subject_id. Small mode is for
-    integration tests and uses reduced reward and auxiliary panels.
+    integration tests and uses reduced reward and auxiliary panels. Exploratory
+    collections retain the chosen panel sizes and are barred from confirmation.
     """
     requests = list(requests)
     sizes = _sizes(requests, small)
@@ -376,6 +385,8 @@ def collect(subject, requests, out, small=False, subject_id="subject", *, contro
         "controls": controls,
         "small": small,
     }
+    if exploratory:
+        design["exploratory"] = True
     lock(root / "design.json", design)
     if (root / "manifest.json").exists():
         manifest = read(root / "manifest.json")
@@ -392,7 +403,7 @@ def collect(subject, requests, out, small=False, subject_id="subject", *, contro
     for i, r in enumerate(requests):
         block = shards / f"{i:05d}"
         if not block.exists():
-            one, log, cost = _one(subject, r, subject_id, sizes, controls)
+            one, log, cost = _one(subject, r, subject_id, sizes, controls, exploratory)
             with TemporaryDirectory(dir=shards) as scratch:
                 temp = Path(scratch)
                 for name, data in (("rows", one), ("evaluation", log), ("costs", cost)):
@@ -499,6 +510,8 @@ def _validate_remote(path, draws, expected, reply):
                 or row["split"] != "train"
                 or row["source"] != source
                 or row["subject_id"] != design["subject_id"]
+                or row.get("exploratory", False) != design.get("exploratory", False)
+                or row.get("margin_counts", sizes["margin"][::2]) != sizes["margin"][::2]
             ):
                 raise ValueError("remote row out of order")
         keep = block[-1]
@@ -534,7 +547,7 @@ def _validate_remote(path, draws, expected, reply):
     return design, manifest
 
 
-def collect_remote(env, requests, out, *, rendering, small=False, chunk_size=4):
+def collect_remote(env, requests, out, *, rendering, small=False, chunk_size=4, exploratory=False):
     """Checkpoint bounded Colab calls locally. Never resubmit a verified chunk on retry.
 
     The remote collect endpoint remains identical to local collection. Pin the
@@ -558,6 +571,8 @@ def collect_remote(env, requests, out, *, rendering, small=False, chunk_size=4):
         controls=not small,
         small=small,
     )
+    if exploratory:
+        base["exploratory"] = True
     spec = dict(**base, requests=draws, machine=machine, chunk_size=chunk_size)
     lock(root / "collection.json", spec)
     if (root / "manifest.json").exists():
@@ -596,6 +611,7 @@ def collect_remote(env, requests, out, *, rendering, small=False, chunk_size=4):
                 out=remote,
                 subject_id=base["subject_id"],
                 small=small,
+                **({"exploratory": True} if exploratory else {}),
             )
             collected = monotonic()
             with TemporaryDirectory(dir=parts) as scratch:

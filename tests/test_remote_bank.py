@@ -128,3 +128,76 @@ def test_full_sizes_include_controls(subject, tmp_path, monkeypatch):
     assert len(read(root / "evaluation.jsonl")["controls"]) == 8
     cost = read(root / "costs.jsonl")
     assert cost["label_cases"] == 12 and cost["reward_cases"] == 640
+
+
+@pytest.mark.parametrize("remote", [False, True])
+def test_ungated_exploration_stays_separate(remote, subject, tmp_path, monkeypatch):
+    pytest.importorskip("tinker")
+    from wsp.cli import _collect, options, run
+    from wsp.stages import bank_rows, train
+    from wsp.training import TrainConfig, fit
+
+    # Use the full panel and controls, with a deterministic local subject.
+    monkeypatch.setattr(subject, "generate", lambda cases, patch=None: [""] * len(cases))
+    env = Transport(tmp_path / "vm", subject) if remote else Environment(subject)
+    root = tmp_path / "exploratory"
+    args = options().parse_args(
+        ["collect", "--subject", "tiny", "--out", str(root), "--per-task", "1", "--exploratory"]
+    )
+    assert _collect(args, env)["rows"] == 36
+    design = read(root / "design.json")
+    assert design["exploratory"] and not design["small"] and design["controls"]
+    rows = bank_rows(root)
+    assert all(r["exploratory"] and r["margin_counts"] == [8, 4] for r in rows)
+    assert all(r["exploratory"] for r in bank._records(root / "bank.jsonl"))
+    with pytest.raises(ValueError, match="exploratory"):
+        train(None, rows, tmp_path / "blocked")
+    with pytest.raises(ValueError, match="exploratory"):
+        run(options().parse_args(["train", "--bank", str(root)]))
+    with pytest.raises(ValueError, match="exploratory"):
+        fit(rows, tmp_path / "blocked", TrainConfig())
+    if not remote:
+        cfg = TrainConfig(
+            seeds=(0,),
+            arms=("effects",),
+            warmup_steps=0,
+            intermediate_steps=1,
+            supervised_steps=0,
+            accumulation=1,
+            d_model=16,
+            passes=1,
+            max_targets=2,
+        )
+        data = fit(list(bank._records(root / "bank.jsonl")), tmp_path / "smoke", cfg, smoke=True)
+        checkpoint = torch.load(data["checkpoints"]["effects"]["0"], weights_only=True)
+        assert data["target_layout"] == "skill_means_v1"
+        assert data["exploratory"] and checkpoint["phase"] == "exploratory"
+        from wsp.training import main
+
+        config = tmp_path / "config.json"
+        write(config, {**vars(cfg), "seeds": [0, 1]})
+        dest = tmp_path / "local"
+        monkeypatch.setattr(
+            "sys.argv",
+            [
+                "wsp.training",
+                "--exploratory",
+                "--bank",
+                str(root / "bank.jsonl"),
+                "--config",
+                str(config),
+                "--out",
+                str(dest),
+            ],
+        )
+        main()
+        report = read(dest / "training.json")
+        assert report["exploratory"] and not report["smoke"]
+        assert len(report["by_seed"]) == 2
+        checkpoint = torch.load(report["checkpoints"]["effects"]["1"], weights_only=True)
+        assert checkpoint["exploratory"] and checkpoint["phase"] == "exploratory"
+    args.exploratory = False
+    args.pilot = tmp_path / "pilot.json"
+    write(args.pilot, {"launch": True, "rendering": "plain"})
+    with pytest.raises(ValueError, match="configuration changed"):
+        _collect(args, env)

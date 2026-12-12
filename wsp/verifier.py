@@ -24,6 +24,7 @@ _METHODS = frozenset(
         "generate",
         "margins",
         "discover",
+        "activity",
         "paired",
         "generate_response",
         "permutation",
@@ -171,6 +172,9 @@ class Verifier:
 
     def margins(self, cases, patch=None):
         return self._rpc("margins", cases, patch)
+
+    def activity(self, cases, layers):
+        return self._rpc("activity", cases, layers)
 
     def discover(self, cases, early, layer, k=8):
         return self._rpc("discover", cases, early, layer, k)

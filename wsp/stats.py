@@ -37,7 +37,7 @@ def pilot_gate(rows, *, seed=0, draws=10000):
     seen = set()
     reduced = False
     for row in rows:
-        reduced |= bool(row.get("small", False))
+        reduced |= bool(row.get("small", False) or row.get("exploratory"))
         if row["task"] not in TASKS:
             raise ValueError("unknown pilot task")
         if "request" in row:
@@ -217,6 +217,8 @@ def _paired(rows, manifest, split, arms, system):
     cells, seeds, questions = defaultdict(dict), set(), defaultdict(set)
     checks = {}
     for r in rows:
+        if r.get("exploratory"):
+            raise ValueError("exploratory measurements cannot enter confirmatory statistics")
         if r["subject"] not in planned or r.get("split", split) != split:
             raise ValueError(f"unexpected subject or split for {split}")
         if r.get("subject_sha256") != hashes[r["subject"]]:
