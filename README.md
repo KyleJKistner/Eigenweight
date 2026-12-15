@@ -65,6 +65,8 @@ The [single-neuron diagnostic](docs/weight-signal.md) uses all 3,072 signed weig
 
 The [existing training workflow](docs/forecast.md) also accepts `--exploratory` for collection and training without a passing fixed-search screen. Exploratory records and checkpoints are excluded from confirmatory comparisons.
 
+The [scaling dry run](docs/scaling.md) asks a prior question with no hosted model. It trains small readers from scratch to predict the next weight of public checkpoints, each against twins trained on scrambled copies, and measures how the gain moves with reader size, data and the way weights are written down. It runs on a CPU.
+
 ## Development and decision rules
 
 Run the [frozen pilot](docs/pilot-design.md) in a deployed session. The repeat below changes the subject prompt format on fresh draws after a failed first screen. Keep the results separate.
