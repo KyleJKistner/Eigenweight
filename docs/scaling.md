@@ -67,14 +67,14 @@ Readers have 100,000 parameters unless stated. A run is 16,000 steps of 64 seque
 | Common view, `noise` twin against `mix`, reads and writes | 0.203 and 0.206 |
 | Common view against `noise`, reads and writes | 0.137 (0.122 to 0.154) and 0.148 (0.129 to 0.166) |
 | The same at 7,000 and 25,000 parameters, writes | 0.143 and 0.137 |
-| The same with 4,000 and 16,000 training units, writes | 0.119 and 0.142 |
+| The same with 4,000, 16,000 and 64,000 training units, writes | 0.119, 0.142 and 0.150 |
 
 - Raw coordinates hold one feature a reader can learn: the correlation between a unit's read and write vectors. A reader that finds it matches the ideal reader checkpoint by checkpoint, from 0.141 at width 128 to 0.041 at width 768.
 - Every run first reaches about 0.04 from a family-wide prior. Whether it went on to read each unit in context depended mostly on the seed. One seed did at three learning rates and from 16,000 training units up, after 13 to 39 million tokens. Two others did not in 74 million. With the loss on write coordinates only, one of those two did after 46 million tokens.
 - The blocked layout learns nothing with paired coordinates 35 tokens apart. `weight_signal.inputs` puts them at least 1,024 apart.
-- In the common view 0.20 of 0.35 bits belong to the axes. What the unit adds does not grow with reader size from 7,000 to 100,000 parameters. It falls to about 0.05 on the 768-wide miniature and on the third tier.
+- In the common view 0.20 of 0.35 bits belong to the axes. What the unit adds does not grow with reader size from 7,000 to 100,000 parameters, or with training units from 16,000 up. It falls to about 0.05 on the 768-wide miniature and on the third tier.
 - GPT-2 and T5 score below the twin, at -0.021 and -0.031, because their scale and bias tokens lie outside the training range. With those tokens set to training medians the gains are 0.046 and 0.008. The ideal reader gets 0.045 and 0.011.
 
 ## Limits
 
-The units are MLP neurons of checkpoints published before late 2020. No attention heads, embedding rows, Qwen3 or hosted model were tested. A sequence holds one unit, so nothing here measures what units or layers say about each other. Intervals cover the held-out panel and not the training seed, and the seed decided which level a raw run reached. The plan holds 72 jobs and 33 of them ran. Views of 8 to 128 coordinates, several units per sequence, the spectral view, the checkpoint-count arm, the smaller steps of the families arm, two more seeds, a learning rate of 0.002 and the two largest readers were not run.
+The units are MLP neurons of checkpoints published before late 2020. No attention heads, embedding rows, Qwen3 or hosted model were tested. A sequence holds one unit, so nothing here measures what units or layers say about each other. Intervals cover the held-out panel and not the training seed, and the seed decided which level a raw run reached. The plan holds 72 jobs and 35 of them ran. Views of 8 to 128 coordinates, several units per sequence, the spectral view, the checkpoint-count arm, the smaller steps of the families arm, two more seeds, a learning rate of 0.002 and the two largest readers were not run.
